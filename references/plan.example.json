@@ -1,0 +1,58 @@
+{
+  "directory": "C:\\Users\\Administrator\\Documents\\盗墓往事",
+  "canvas": "第1章分镜.json",
+  "nodes": [
+    {
+      "label": "资产01 项云峰·现在",
+      "type": "remote-imageGenerationNode",
+      "x": 0,
+      "y": 0,
+      "prompt": "人物定妆照。32岁中国男性，极短寸头，微胖有小肚腩，旧黑夹克内搭灰色毛衣，面无表情看镜头。写实摄影风格，中性灰背景，半身，正面光，高清。",
+      "provider": "qianwen",
+      "model": "qianwen-image",
+      "size": "2K",
+      "ratio": "9:16",
+      "role": "人物·项云峰（现在，32岁）",
+      "detail": "脸型、五官、极短寸头、微胖体型与小肚腩、旧黑夹克＋灰毛衣的服装必须与参考图一致，不要换脸、不要改变年龄感"
+    },
+    {
+      "label": "资产05 漠河老家",
+      "type": "remote-imageGenerationNode",
+      "x": 0,
+      "y": 420,
+      "prompt": "场景设定图。东北雪村木刻楞民居，原木墙体，厚积雪屋顶，木栅栏院墙，白桦林与雪山远景，黄昏冷蓝色调，无人物。写实摄影风格。",
+      "provider": "qianwen",
+      "model": "qianwen-image",
+      "size": "2K",
+      "ratio": "9:16",
+      "role": "场景·漠河老家（东北雪村木刻楞）",
+      "detail": "原木墙体、厚积雪屋顶、木栅栏院墙、白桦林与雪山的空间关系必须与参考图一致"
+    },
+    {
+      "label": "分镜01 出狱",
+      "type": "remote-imageGenerationNode",
+      "x": 520,
+      "y": 0,
+      "prompt": "中景。清晨，高大灰色铁门缓缓打开，一个穿旧黑夹克的微胖男人拎着牛皮纸信封走出来，身后是灰墙与探照灯。冷调晨雾，电影感侧逆光，35mm，浅景深。",
+      "provider": "qianwen",
+      "model": "qianwen-image",
+      "size": "2K",
+      "ratio": "9:16"
+    },
+    {
+      "label": "分镜08 漠河",
+      "type": "remote-imageGenerationNode",
+      "x": 520,
+      "y": 420,
+      "prompt": "远景转中景。雪村夜晚，少年背着书包站在木刻楞院子门口回头望，屋里有昏黄灯光。冷蓝雪夜，暖黄窗光对比，电影感。",
+      "provider": "qianwen",
+      "model": "qianwen-image",
+      "size": "2K",
+      "ratio": "9:16"
+    }
+  ],
+  "links": [
+    { "from": "分镜01 出狱", "to": ["资产01 项云峰·现在"] },
+    { "from": "分镜08 漠河", "to": ["资产01 项云峰·现在", "资产05 漠河老家"] }
+  ]
+}
