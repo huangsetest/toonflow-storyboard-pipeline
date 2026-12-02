@@ -167,3 +167,14 @@ Toonflow 的参考图机制是「**连线 + 提示词占位符 + 顺序表**」�
 - switchCanvas 之后**同一会话连调两次 getAppState** 才能正常操作节点（老坑，仍然有效）。
 - ⚠️ 浏览器打开 Toonflow 页面后**不要 navigate / 高频 eval**——会卡死 bun 服务事件循环
   （HTTP 全部超时），只能杀进程重启。
+
+## 七、多实例与端口漂移（2026-12-02 补充）
+
+- **同时跑着两个 bun 实例时**：`desktopRuntime.json` 只记最后一个启动的，`tfctl` 会连到**旧实例**，
+  表现为 `getAppState` 返回 `panel: home`、`findCanvasNodes` 返回 0 节点或「页面已断开」。
+  排查：`tasklist | findstr bun.exe` 看有几个；`netstat -ano | findstr LISTENING` 对端口。
+  处理：杀掉多余实例，并把 `desktopRuntime.json` 手工改成存活实例的 `{"pid":…, "port":…}`。
+- **app 重启后浏览器标签要重新注册连接**：connection id 每次都变。
+  新的免浏览器流程：`GET /api/mcp/status` 拿到 `canvasId` 非空那条 connection id →
+  `tfctl.MCP(directory=…, connection_id=…)` → `switchCanvas` → 同会话两次 `getAppState` → 操作节点。
+  （`switchCanvas` 由 MCP 触发即可，浏览器不必手动切画布。）
