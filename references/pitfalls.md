@@ -134,3 +134,36 @@ Toonflow 的参考图机制是「**连线 + 提示词占位符 + 顺序表**」�
 - Python 在 Windows 管道/pythonw 下 stdout 可能是 GBK，`sys.stdout.reconfigure(encoding="utf-8")` 兜住。
 - 批量跑之前先用 1 张图验证「参考图是否生效」（看人物是否和资产图一致），
   否则 16 张跑完才发现参考图没上传成功。
+
+---
+
+## 五、外部给 videoNode 挂视频（JSON 直改，2026-12-02 实测）
+
+- `remote-videoNode` **没有 target handle**，MCP 连不上线；先用 `remote-videoGenerationNode`
+  建边（它有 `in` handle 接 IMAGE 的 `image` 输出），连好后再 JSON 直改节点 `type` 回
+  `remote-videoNode`，边会保留。
+- 视频内容的**真身是节点的 `data.outputs`**（顶层 `outputs` 只是镜像，重启后 app 按
+  `data.outputs` 恢复封面）：
+  ```json
+  {"video": {"dataType": "VIDEO", "value": {"url": "assets/<nodeId>/video<uuid>.mp4", "mimeType": "video/mp4"}}}
+  ```
+  两处都写（`data.outputs` + 顶层 `outputs`）最稳。url 用相对路径正斜杠。
+- mp4 放 `assets/<videoNodeId>/video<uuid>.mp4`，**文件名前缀必须是 `video`**，uuid 任意。
+- `node:setVideo` 对该节点类型不可用（用 `getNodeTools` 查实际可用函数再调）。
+- `getCanvasNodes` 回显的 `outputs` 恒空 ≠ 数据丢了——app 规范化清洗只影响回显，
+  **以 UI 渲染为准**（截图验收）。
+- 顶层 `outputs` 结构是 `{dataType:"VIDEO", value:{url, mimeType}}`，不是字符串路径。
+
+## 六、重启后用浏览器恢复「项目+画布」状态
+
+- Toonflow 是单实例 bun 应用，外部改 JSON 后必须重启才能重读；启动方式
+  `cd <stable>\app\bin && ./bun.exe ../Resources/main.js`（端口每次变，读 desktopRuntime.json）。
+- 浏览器恢复状态必须用**裸 `http://127.0.0.1:<port>/#/home`**——带 `?desktop=1` 的标签里
+  `projectEntry` 按钮是 disabled 的（desktop 模式限定）。
+- 点击链：`button.projectEntry`（项目卡）→ 顶部画布 tab（下拉展开）→ 点「第X章分镜」文本节点。
+- tfctl 侧：**必须显式 `connection_id` 指定 canvas 连接**（从 `/api/mcp/status` 的
+  connections 里挑 `state.canvasId` 非空那条），否则挑到 home 连接，switchCanvas 报
+  「工作区已切换」死循环。
+- switchCanvas 之后**同一会话连调两次 getAppState** 才能正常操作节点（老坑，仍然有效）。
+- ⚠️ 浏览器打开 Toonflow 页面后**不要 navigate / 高频 eval**——会卡死 bun 服务事件循环
+  （HTTP 全部超时），只能杀进程重启。
