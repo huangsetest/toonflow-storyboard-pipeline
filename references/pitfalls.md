@@ -108,6 +108,57 @@ Toonflow 的参考图机制是「**连线 + 提示词占位符 + 顺序表**」�
 - **超长提示词会静默卡死**（不报错不说话），system 超过 ~2200 字 / 单轮超过 ~5000 字必须压缩。
 - **不支持参考图**（换脸严重），人物一致性要求高时不要用它。
 
+### ⚠️ bsk 在豆包页取不到 snapshot（2026-12-03 踩坑，chat 全废）
+- 现象：Toonflow 里选「豆包（网页版·免 API）」→ 报「找不到豆包输入框」。
+  根因不是豆包没登录，也不是页面没加载 —— 是 **bsk 0.6.0 的 snapshot 直接报错**：
+  `Chrome blocked CDP access to another extension's content in this tab`
+  （豆包页里挂了别的扩展 iframe，bsk 无权访问）。
+- 判定方法：`bsk navigate https://www.doubao.com/chat/ --session <sid>` 后 `bsk snapshot`，
+  若输出是这行 error（而不是节点树），就是这个问题。
+- **正解：豆包对话也走裸 CDP**（`quark_cdp.py`，夸克调试端口实测 **9333**，
+  quark_cdp 默认依次试 9336/9335/9334/9333），和豆包生图同一条路。
+  - 输入框：`[contenteditable="true"]`（ProseMirror），`Input.insertText` 灌字
+  - 回复：`[data-testid="message_text_content"]` 列表，取最后一条
+  - 已封装为 `doubao_cdp_driver.chat()`，`bridge.py` 的 `generate_chat()` 调它
+- 千问页没这个扩展冲突，**仍可用 bsk**；所以现在是「千问走 bsk、豆包走 CDP」的混搭。
+
+### ⚠️ 豆包「新对话」必须「导航」，不能只点按钮（2026-12-03，chat 连续调用全废）
+- 现象：第 1 次对话正常，第 2 次开始 180s 超时；豆包页面上出现一条超长用户气泡，
+  内容是「用一句话说明什么是剧情转折。检查女员工工身着制服？用一句话说明…」
+  ——**多轮提示词被黏成一条消息发出去**，豆包直接不回复。
+- 根因 A：**点「新对话」按钮不换会话**。实测点完 URL 仍是 `https://www.doubao.com/chat/38458182747237378`，
+  历史消息和输入框里的残留都还在。
+  → 正解是 **`tab.goto("https://www.doubao.com/chat/")` 导航**到首页拿全新会话，
+    等 `[contenteditable="true"]` 出现（最多等 20s），再兜底点一次「新对话」。
+- 根因 B：**`Input.insertText` 是在光标处插入**，编辑器里的残留文本会被一起发出去。
+  → 正解是**发送前显式清空编辑器**：
+    `selectNodeContents` → `removeAllRanges` → `addRange` → `execCommand('delete')` → `innerHTML=''`
+    → 派发 `InputEvent('input')`，然后再 insertText。
+- 基线计数也必须用「**AI 回复条数**」而不是总消息数：总消息数会把用户气泡算进去，
+  而新对话按钮有时没真正清空历史 —— 用错基线就会把用户那条超长提示词当成 AI 回复取走。
+- 区分用户/AI 气泡（豆包 DOM）：
+  - 用户气泡祖先 class 含 `justify-end`（右对齐）
+  - AI 气泡祖先 class 含 `flex-col`（左对齐整宽）
+  - `message_text_content` 两者都有，**必须按 class 过滤**，否则取到自己的提示词。
+- 验证基线：修复后连跑 3 次，每次日志都应是「基线 AI 回复 0 条」+ 独立回复。
+
+### ⚠️ GEN_LOCK 不可重入（自己踩的）
+- `bridge.py` 里 `GEN_LOCK` 只允许 `_handle_chat()` 那一层拿。
+- 内层函数（`generate_chat` 等）**绝不能再 `with GEN_LOCK:`** —— `threading.Lock` 不可重入，
+  会自死锁：流式只吐一个 role 帧就永远没内容，日志也不报错，极难查。
+- 症状对照：日志只有 `chat prompt=...` 之后没有「回复完成」，前端一直转圈。
+
+### ⚠️ 桥接进程必须保活（2026-12-03）
+- 桥接真身在 **`C:\doubao-bridge\`**（不是 WorkBuddy 工作区里那份同名旧副本）。
+- 它是「一次性后台进程」，靠临时会话拉起的话，**会话一收就死**，
+  Toonflow 侧表现是 `Connection refused`（错误文案以 `Conn` 开头）。
+- 已加 `C:\doubao-bridge\watchdog.py`：每 20s 探 `/health`，连续 2 次失败就用
+  `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` 完全分离地重启 bridge.py。
+  自启脚本 `Startup\DoubaoBridge.cmd` 拉的是 watchdog.py。
+- 排查桥接是否活着：`curl http://127.0.0.1:8095/health` + `netstat -ano | grep 8095`。
+  注意 Windows 下 `SO_REUSEADDR` 允许同一端口多实例，先确认没有重复进程。
+
+
 ### 提示词长度
 `bridge.clean_prompt()` 会把 Toonflow 拼进来的「参考资料全文」截掉并限长：
 - 豆包默认 400 字（`BRIDGE_PROMPT_LIMIT`）
@@ -168,13 +219,145 @@ Toonflow 的参考图机制是「**连线 + 提示词占位符 + 顺序表**」�
 - ⚠️ 浏览器打开 Toonflow 页面后**不要 navigate / 高频 eval**——会卡死 bun 服务事件循环
   （HTTP 全部超时），只能杀进程重启。
 
-## 七、多实例与端口漂移（2026-12-02 补充）
+## 七、通义万相（create.wan.video）网页生图接入
 
-- **同时跑着两个 bun 实例时**：`desktopRuntime.json` 只记最后一个启动的，`tfctl` 会连到**旧实例**，
-  表现为 `getAppState` 返回 `panel: home`、`findCanvasNodes` 返回 0 节点或「页面已断开」。
-  排查：`tasklist | findstr bun.exe` 看有几个；`netstat -ano | findstr LISTENING` 对端口。
-  处理：杀掉多余实例，并把 `desktopRuntime.json` 手工改成存活实例的 `{"pid":…, "port":…}`。
-- **app 重启后浏览器标签要重新注册连接**：connection id 每次都变。
-  新的免浏览器流程：`GET /api/mcp/status` 拿到 `canvasId` 非空那条 connection id →
-  `tfctl.MCP(directory=…, connection_id=…)` → `switchCanvas` → 同会话两次 `getAppState` → 操作节点。
-  （`switchCanvas` 由 MCP 触发即可，浏览器不必手动切画布。）
+2026-12-03 新增 `C:/doubao-bridge/wan_driver.py` + `data/providers/wan.ts`（模型 id `wan-image`）。
+**性价比最高的一条通道**：2 积分出 4 张 2K 无水印（≈0.5 分/张，即梦 2K 要 8 分/张）。
+
+- 页面 `/generate/image/generate?model=wan2.7-pro`，**输入框是 Slate 且初始不存在**：
+  必须先对占位区 `[class^=BottomAreaCenter-]` 派发**真实鼠标事件**
+  （`Input.dispatchMouseEvent` mousePressed+mouseReleased），之后才挂出 `div[contenteditable=true]`；
+  `element.click()` 一律无效，会误以为页面没有输入框。
+- 提示词用 `Input.insertText` 写入即可（Slate 识别）；清空用 Ctrl+A + Backspace，
+  **不要**改 innerText（React 状态不同步，提交按钮仍禁用）。
+- 一次性关闭公告弹窗：按钮文本 `Understood`。
+- 设置面板：点显示「2K 1:1」的胶囊（`[class^=Title-]`）→ `[data-test-id="creation-form-box-Setting"]`
+  → 分辨率/比例都是 `.ant-segmented-item`，直接按 `innerText` 文本点（`input.checked` 判断已选）；
+  选完按 Esc 收起。
+- 模型下拉：`[data-test-id="creation-form-button-model"]` → `.ant-popover` 内叶子节点文本匹配
+  （`Wan2.7 Pro` / `Wan2.7` / `Wan 2.6` / `Wan2.5 Preview` / `Wan2.2 Flash` / `Wan2.1 Plus`）。
+- 提交按钮是 **div**（不是 button）：`[data-test-id="creation-form-button-submit"]`，
+  **积分不足时带 `disabled` 属性**，真实点击也无反应，必须提前判断，否则只会白等到超时。
+- **积分 0 时提交不了**：点右上 `[class^=CreditWrapper-]` 悬停 → 弹层里「Check in」按钮
+  → 每天 +6 分（1 天有效）。注意悬停弹层鼠标移开就消失，用 JS `.click()` 点它最稳。
+- 一次提交固定 **4 张**、扣 **2 分**（Wan2.7 Pro 2 分 / Wan2.7 1 分）。
+- 结果图 URL：`https://cdn.wanxai.com/wanx/<boardId>/text_to_image/<hash>_<0-3>.png?x-oss-process=...`
+  **去掉 `?x-oss-process=...` 才是原图**（10MB，9:16 2K = 1530×2720，无水印）；
+  带 query 的是 500px webp 缩略图。图片 `Referer` 传 `https://create.wan.video/` 即可下载。
+- 只做文生图 tab，**不支持参考图**（要锁人物一致性的镜头仍用千问）。
+
+## 八、wan27ai.org 第三方 Wan 2.7（`wan27-image`）
+
+2026-12-03 接入 `C:/doubao-bridge/wan27_driver.py` + `data/providers/wan27.ts`。
+
+**先说结论：这站要花钱，免费额度用不了。** 匿名访客按 IP 只给 **10 credits**，
+而 1K 一张要 **20**（2K=30，4K=40）→ 点生成直接弹 sonner toast
+`Insufficient credits. Please top up to keep creating.`，一张都出不来。
+充值约 $1/100 credits。**因此没放进 auto 降级链**（`AUTO_ORDER` 里没有它），
+只有节点里显式选「wan27ai」才会调用。
+
+它唯一的价值：**参考图最多 9 张**（`mode: ["text","multiReference"]`），
+其余通道要么不支持（豆包/万相/即梦/百度/元宝），要么只 3 张（千问）。
+
+技术要点（DOM 全部是 shadcn/ui + React，比其它站好抓）：
+- 提示词 `textarea#image-prompt`，`Input.insertText` 能触发 React onChange，
+  填完 `Generate Images` 立刻从 disabled 变可用（这点可用来判断填入成功）。
+- 模式：按钮文本 `Text to Image` / `Image to Image`；分辨率：按钮文本 `1K/2K/4K`，
+  都是 JS `.click()` 就生效（React onClick 正常，不需要真实鼠标）。
+- 参考图：`input[type=file][accept="image/*"][multiple]`，用
+  `Runtime.evaluate` 取 objectId → `DOM.setFileInputFiles` 塞文件最省事。
+- 免责勾选 `[role=checkbox]`，默认 `data-state=checked`（提交前仍建议确认一次）。
+- **额度文案在页面靠下的生成器面板里**，`document.body.innerText.slice(0,1500)` 读不到；
+  而且直接 `querySelectorAll('*')` 会被 Next.js 的 `<script>` RSC payload 灌满
+  （里面也含 "credits" 字样）→ 必须限定 `span,div,p` 且 `children.length===0`
+  再按 `/^(Remaining|Cost)\s+[\d,]+\s+credits$/` 精确匹配。
+- 提交按钮**不会**因额度不足而 disabled，只靠 toast 报错 → 必须事前比对剩余与消耗。
+- 结果图 URL 形态未实测（拿不到额度），驱动用「基线差集 + 排除站内素材
+  （`/imgs/`、badge、logo、svg、googleusercontent、naturalWidth<256）」探测。
+
+## 九、RunningHub「Runow」免费生图（`runow-image`）
+
+2026-12-03 接入 `C:/doubao-bridge/runow_driver.py` + `data/providers/runow.ts`。
+用户指定「用全能图片，免费」→ 固定选模型 **`全能图片2.0-低价版`**（计费返回 `free:true`）。
+
+⚠️ **计费后来变了**：接入时该模型显示「免费」，实测前 3~4 张确实 `free:true`；
+额度用完后 1K/2K 变成 **19 积分/张**、4K 30 积分（从账户余额扣）。
+所以它**没进 auto 降级链**，只有节点里显式选 RunningHub 才会扣钱。
+
+画质：9:16 出 1536×2752 JPG（约 4.8MB），只在**画面左上角**有一个很淡的「AI生成」标记，
+单张 35~40 秒。驱动会把当前单价（`免费` / `19积分`）打进日志。
+
+Runow 是 RunningHub 的新版编辑器（React，自研 `qcv2-*` 类名，不是 antd）：
+
+- 提示词：`div[contenteditable].qcv2-hero-mention-editor`，**必须真实鼠标点击**才聚焦，
+  再用 `Input.insertText`；清空用 Ctrl+A + Backspace（改 innerHTML 不同步）。
+  填好后 `.qcv2-composer-button.is-send` 才从 `disabled` 变可用 —— 可用来判断填入成功。
+- 模型选择：点 `.qcv2-hero-chip.is-model` → 弹 `.qcv2-model-dropdown`（30+ 项，可滚动），
+  条目是 DIV，要先 `scrollIntoView({block:'center'})` 再真实点击。
+  列表里「官方版」要积分，只有「低价版」才是 0 分。
+- 比例/分辨率：`.qcv2-hero-chip.is-params` → `.qcv2-panel-params`，
+  结构是 `.qcv2-panel-param` → `.qcv2-aggregate-ratio-grid > button.qcv2-aggregate-ratio`（比例）
+  和 `.qcv2-aggregate-segment > button[title]`（1k/2k/4k，小写）；用 `aria-pressed` 判断已选。
+  ⚠️ 面板**第一次点常常打不开**（焦点还在编辑器），要重试 2~3 次。
+- ⚠️ **最大的坑：标签页必须在最前台**。页面切到后台会被 Chrome 节流，
+  「任务已提交…01:22」的计时会**卡死不动**（`1 个生成中` 永远不消失），
+  看着像超时。驱动每次 `Page.bringToFront` + `Emulation.setFocusEmulationEnabled`，
+  轮询中若文本两轮无变化也会再拉一次前台。
+- 提交后 URL 变成 `/runow/<projectId>?view=chat`，同一项目页可连续发新的提示词（复用一个项目，
+  避免每张图建一个项目）。
+- 结果图：`https://rh-qc-files.xiaoyaoyou.com/qc/archive/<YYYYMM>/<uid>/<pid>/<nodeId>/<uuid>.jpg`
+  **去掉 `?imageMogr2/...` 才是原图**（带 query 是 1440 宽 webp 290KB）。
+  只认 `/qc/archive/` 这个路径前缀，能干净排除首页灵感图（`/uploads/`）。
+- 内部接口（`qc-service/task/quick-creation/prepare|commit`）body 里带
+  `bindingId` + `skuId`，但**直接 fetch 会 403 TOKEN_MISSION**（要额外签名头），
+  所以只能走 DOM，别去逆向接口。
+
+## 十、Toonflow 文本模型走 new-api 网关时的限流（2026-12-03）
+
+- Toonflow 的「new api」供应商指向 `http://192.210.174.165:3001/v1`（vip 分组）。
+- 报 `500 {"message":"rpm exhausted","type":"quota_exceeded_error","param":"","code":"8"}`
+  **不是 Toonflow 的问题，是 new-api 上游渠道被打满**。查日志：
+  `ssh -i ~/.ssh/id_ed25519 root@192.210.174.165 "docker logs new-api --since 30m | grep 'channel error'"`
+- 典型误判：截图里模型下拉选的是「豆包（网页版）」，但面板里那条 500 其实是**上一次**
+  用 kimi-k3 时留下的历史报错 —— 先分清「当前请求失败」还是「历史消息里的报错」。
+- **根因**：`vip` 分组里某模型只有一条渠道在用（kimi-k3 只有 #25 `sensenova multi`），
+  它一限流就直接 500，**没有兜底**。
+- **修法**：给同一模型挂一条健康渠道作备援（kimi-k3 → 加 #33 `sensenovaintl`，
+  `model_mapping` 映射到 `sensenova-6.8-flash-lite`，ability 优先级给低于主渠道）。
+  ⚠️ **channels 和 abilities 两张表都要写**，只写 channels 会报
+  `503 No available channel for model X under group Y (distributor)`。
+  改完必须 `docker restart new-api` 刷新路由缓存。
+- 渠道状态自检：
+  `python3 -c "import sqlite3;c=sqlite3.connect('/root/new-api/data/one-api.db');print(list(c.execute(\"SELECT id,name,status,priority FROM channels WHERE models LIKE '%kimi%'\")))"`
+- 改 DB 前先备份：`cp one-api.db one-api.db.bak-<用途>-<时间戳>`。
+
+## 十一、RunningHub 国际站（runninghub.ai，`rhai-image`）
+
+2026-12-03 接入 `C:/doubao-bridge/rhai_driver.py` + `data/providers/rhai.ts`。
+和第九节的 `runninghub.cn` **是两套独立账号/积分/模型目录**，前端同为 qcv2 那一套。
+
+**全量价格扫描**（`_rhai_prices.py`，28 个图片模型逐个点开读 `.qcv2-hero-fee-value`，
+结果落 `_rhai_prices.json`）：
+
+| 价格 | 模型 |
+|---|---|
+| **免费** | `GPI Image2.0-Low-Cost`、`Nano Banana2-Low-Cost` ← 默认用这个 |
+| 6.8 | `Nano Banana2-Lite-Low-Cost` |
+| 10.88 | `Seedream 5.0 Flash` |
+| 13.6 | `Seedream 5.5` / `Seedream V4.7` / `Grok Imagine--Official` |
+| 20.4 ~ 47.6 | Nano Banana 2.1 / Seedream 4.6 / Seedream 5.0 Pro / GPT Image2.5 系列 |
+| 59.84 / 73.44 / 81.6 | Kling 4.0 Image / GPT Image2.0-Official / Nano Banana Pro-Official |
+| 121.04 | GPT-Image-2.6-Sunburst / -Flare |
+| 522.92 | `Kling 4.0 Long Image`（最贵） |
+| 实时价格 — | `Seedream 5.0 Lite`、`Seedream 4.0`（不预标价，提交才知道） |
+
+与 .cn 站的差异点：
+- 模型条目是 `.qcv2-model-row`，名字在内部 `<strong>` 里（.cn 站是靠 innerText 精确匹配）。
+  遍历/点选都要 `(e.querySelector('strong')||{}).innerText`。
+- 分辨率多一档 **3k**（1k/2k/3k/4k）。
+- 结果图走**香港节点** `rh-hk-qc-files.xiaoyaoyou.com/qc/archive/...`，
+  9:16 2K ≈ 1536×2752 JPG / 3MB。
+- ⚠️ **只认 `/qc/archive/`**：首页/项目页的灵感图、上传素材都是 `/uploads/`，
+  用 `-files.`/`/qc/` 这种宽前缀会把推荐图当结果（实测 7 秒就"出图"的假成功）。
+- 内部接口同样 `403 TOKEN_MISSION`（`uc/getUserInfo` 也是），走不了。
+  账户余额可从 `localStorage.userInfo` 读：`pointBalance`（积分）、`walletInfo.balance`（钱包）。

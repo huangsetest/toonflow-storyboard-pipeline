@@ -9,3 +9,8 @@ shots_log.json
 .DS_Store
 Thumbs.db
 node_modules/
+
+# 调试产物（一次性截图 / 中间结果，别进仓库）
+*.webp
+*_generated_urls.json
+*.tmp-*

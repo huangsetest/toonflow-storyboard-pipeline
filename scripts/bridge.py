@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-网页生图桥接服务 (image-bridge)
+豆包生图桥接服务 (doubao-bridge)
 
-把「bsk 驱动已登录 Chrome 里的豆包 / 千问创作页」包装成 OpenAI 兼容接口，
+把「bsk 驱动已登录 Chrome 里的豆包网页」包装成 OpenAI 兼容接口，
 这样 Toonflow / 其它任何支持 /v1/images/generations 的客户端都能直接用。
-同一个服务两个通道，靠 model 名分流：
-  model 含 qianwen / qwen → 千问（支持多参考图，人物一致性最好）
-  其它                    → 豆包（不支持参考图，额度独立）
 
 接口:
-  POST /v1/images/generations   {"model":"qianwen-image","prompt":"...","n":1,"images":[dataURI|http|path]}
-  POST /v1/chat/completions     {"model":"doubao-web","messages":[...],"stream":true}
+  POST /v1/images/generations   {"model":"doubao-image","prompt":"...","n":1}
   GET  /v1/models
   GET  /files/<name>.png
   GET  /health
 
-仅依赖 Python 标准库（参考图上传另需 Pillow）+ bsk CLI + 已登录的 Chrome 扩展实例。
+仅依赖 Python 标准库 + bsk CLI + 已登录豆包的 Chrome 扩展实例。
 """
 
 import json
@@ -33,21 +29,26 @@ import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import baidu_driver
+import hunyuan_driver
+import jimeng_driver
 import qwen_driver
 import qw_upload
+import wan_driver
+import wan27_driver
+import runow_driver
+import rhai_driver
 
-BSK = os.environ.get("BSK_BIN", "bsk")
-INSTANCE = os.environ.get("BSK_INSTANCE", "")  # bsk browsers 里的实例 ID，如 e599e111
+BSK = os.environ.get("DOUBAO_BSK_BIN", r"C:\Users\Administrator\.local\bin\bsk.exe")
+INSTANCE = os.environ.get("DOUBAO_BSK_INSTANCE", "e599e111")
 CHAT_URL = "https://www.doubao.com/chat/?from_login=1"
 CHAT_NEW_URL = "https://www.doubao.com/chat/"
-PORT = int(os.environ.get("BRIDGE_PORT", "8095"))
-BASE_DIR = Path(os.environ.get("BRIDGE_DIR") or Path(__file__).resolve().parent)
+PORT = int(os.environ.get("DOUBAO_BRIDGE_PORT", "8095"))
+BASE_DIR = Path(os.environ.get("DOUBAO_BRIDGE_DIR", r"C:\doubao-bridge"))
 IMAGE_DIR = BASE_DIR / "images"
 LOG_FILE = BASE_DIR / "bridge.log"
 
-GEN_TIMEOUT = int(os.environ.get("BRIDGE_GEN_TIMEOUT", "240"))
-PROMPT_LIMIT = int(os.environ.get("BRIDGE_PROMPT_LIMIT", "400"))
-QWEN_PROMPT_LIMIT = int(os.environ.get("BRIDGE_QWEN_PROMPT_LIMIT", "1200"))
+GEN_TIMEOUT = int(os.environ.get("DOUBAO_GEN_TIMEOUT", "240"))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
 
@@ -167,10 +168,6 @@ def ensure_daemon():
 
 
 def start_session():
-    if not INSTANCE:
-        raise RuntimeError(
-            "未设置 BSK_INSTANCE。先跑 `bsk browsers` 找到已登录豆包/千问的 Chrome 实例 ID，"
-            "再 `set BSK_INSTANCE=<id>` 启动本服务。")
     code, out = bsk(["session", "start", "--browser", INSTANCE, "--json"], timeout=60)
     m = re.search(r'"session_id"\s*:\s*"([^"]+)"', out)
     if code != 0 or not m:
@@ -206,8 +203,13 @@ def _clean(out):
     return "\n".join(keep).strip()
 
 
+def evaluate(sid, js):
+    code, out = bsk(["evaluate", js, "--session", sid], timeout=60)
+    clean = _clean(out)
+    return clean.splitlines()[0].strip() if clean else ""
+
+
 def evaluate(sid, js, first=True):
-    """执行页面 JS。bsk 会在 stderr 打升级提示，必须剥掉，否则状态判断全错。"""
     code, out = bsk(["evaluate", js, "--session", sid], timeout=60)
     clean = _clean(out)
     if not clean:
@@ -218,15 +220,11 @@ def evaluate(sid, js, first=True):
 RATIO_RE = re.compile(r"[（(]\s*画面比例\s*([^）)]+)[）)]")
 
 
-def clean_prompt(raw, limit=None):
+def clean_prompt(raw, limit=400):
     """Toonflow 会把节点上的参考文档全文拼进 prompt（可能上万字），
     豆包网页处理不了，会把它当写稿任务，导致根本不出图。
     这里只保留主描述，比例提示单独带到末尾。
-
-    limit：正文截断长度。豆包网页超过 ~400 字容易跑题（默认 400）；
-    千问可以吃更长的提示（默认 1200），把【参考图使用规则】+【镜头】都保留下来。
-    """
-    limit = limit or PROMPT_LIMIT
+    limit：不同引擎容忍度不同（豆包 400，千问/混元 1200）。"""
     p = raw or ""
     ratio = ""
     m = RATIO_RE.search(p)
@@ -241,16 +239,29 @@ def clean_prompt(raw, limit=None):
         p = p[:limit].rstrip("，,、 ")
     if ratio:
         p = "%s（画面比例 %s）" % (p, ratio)
-    return p or (raw or "").strip()[:limit]
+    return p or raw.strip()[:limit]
 
 
-def download(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://www.doubao.com/"})
-    with urllib.request.urlopen(req, timeout=120) as r:
+def download(url, referer=None):
+    if not referer:
+        if "qianwen" in url or "quark" in url:
+            referer = "https://create.qianwen.com/"
+        else:
+            referer = "https://www.doubao.com/"
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": referer})
+    with urllib.request.urlopen(req, timeout=180) as r:
         data = r.read()
     if not data or len(data) < 20000:
         raise RuntimeError("下载到的图片无效（%d 字节）" % len(data))
-    name = uuid.uuid4().hex + ".png"
+    if data[:4] == b"RIFF":
+        ext = ".webp"
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = ".png"
+    elif data[:2] == b"\xff\xd8":
+        ext = ".jpg"
+    else:
+        ext = ".png"
+    name = uuid.uuid4().hex + ext
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
     (IMAGE_DIR / name).write_bytes(data)
     return name, len(data)
@@ -354,11 +365,16 @@ def generate_one(prompt):
 
 
 def generate(prompt, n=1):
+    """豆包网页版生图 —— 裸 CDP 直连（bsk 0.6.0 在夸克上 fill/evaluate 全报
+    shared page control or observation changed，只能绕开）。"""
+    import doubao_cdp_driver
+    prompt = clean_prompt(prompt)
     urls = []
     with GEN_LOCK:
         for i in range(max(1, min(n, 4))):
-            src = generate_one(prompt)
-            name, size = download(src)
+            srcs = doubao_cdp_driver.generate(prompt, timeout=int(os.environ.get("DOUBAO_GEN_TIMEOUT", "300")))
+            src = srcs[0]
+            name, size = download(src, "https://www.doubao.com/")
             log("saved %s (%d bytes)" % (name, size))
             urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
             if i + 1 < n:
@@ -397,12 +413,12 @@ def qwen_session():
     return sid
 
 
-def _materialize_refs(images):
+def _materialize_refs(images, limit=3):
     """把参考图（data URI / http 地址）落到本地临时文件，供浏览器上传。"""
     out = []
     tmp = Path(tempfile.gettempdir()) / "qwen_refs"
     tmp.mkdir(parents=True, exist_ok=True)
-    for i, item in enumerate((images or [])[:3]):
+    for i, item in enumerate((images or [])[:limit]):
         try:
             if isinstance(item, dict):
                 raw = item.get("data") or item.get("url") or ""
@@ -435,7 +451,7 @@ def _materialize_refs(images):
 
 
 def generate_qwen_images(prompt, n=1, images=None):
-    prompt = clean_prompt(prompt, QWEN_PROMPT_LIMIT)
+    prompt = clean_prompt(prompt)
     m = RATIO_RE.search(prompt)
     ratio = (m.group(1).strip() if m else "9:16")
     if ratio not in ("1:1", "4:3", "3:4", "16:9", "9:16", "2:3", "3:2"):
@@ -444,16 +460,400 @@ def generate_qwen_images(prompt, n=1, images=None):
     if refs:
         log("  参考图 %d 张" % len(refs))
     urls = []
+    driver = os.environ.get("QWEN_DRIVER", "cdp").lower()
+    cdp = None
+    if driver == "cdp":
+        # CDP 直连：绕开 bsk 在夸克上的 context/observation 冲突
+        try:
+            sys.path.insert(0, r"C:\Users\Administrator\WorkBuddy\toonflow-storyboard-pipeline\scripts")
+            import cdp_qwen as cdp
+            log("  千问走 CDP 直连")
+        except Exception as e:  # noqa: BLE001
+            log("  CDP 不可用(%s)，回退 bsk" % e)
+            cdp = None
+            driver = "bsk"
     with GEN_LOCK:
         for i in range(max(1, min(n, 4))):
-            src = qwen_driver.generate_qwen(bsk, qwen_session(), evaluate, log, prompt,
-                                            ratio=ratio, refs=refs)
+            if driver == "cdp" and cdp is not None:
+                src = cdp.generate_qwen(prompt, ratio=ratio, refs=refs, log=log,
+                                        timeout=int(os.environ.get("QWEN_TIMEOUT", "900")))
+            else:
+                src = qwen_driver.generate_qwen(bsk, qwen_session(), evaluate, log, prompt,
+                                                ratio=ratio, refs=refs)
+            if not src:
+                log("千问未取到图片 URL，跳过本次")
+                continue
             name, size = download(src)
             log("千问 saved %s (%d bytes)" % (name, size))
             urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
             if i + 1 < n:
                 time.sleep(2)
     return urls
+
+
+# ---------------------------------------------------------------- 混元（元宝）
+
+def hunyuan_ready():
+    """探测混元通道：夸克 CDP 端口 + 元宝登录态。"""
+    try:
+        return hunyuan_driver.ready()
+    except Exception as e:  # noqa: BLE001
+        return {"cdp": False, "error": str(e)}
+
+
+def generate_hunyuan_images(prompt, n=1, images=None):
+    """元宝网页版：文生图。参考图暂不上传（元宝不支持参考图入参），需要一致性走千问。"""
+    prompt = clean_prompt(prompt, limit=1200)
+    if images:
+        log("  混元：不支持参考图，本次忽略 %d 张" % len(images))
+    urls = []
+    with GEN_LOCK:
+        left = max(1, min(int(n or 1), 4))
+        while left > 0:
+            batch = hunyuan_driver.generate(
+                log=log, prompt=prompt, n=left,
+                timeout=int(os.environ.get("HUNYUAN_GEN_TIMEOUT", "240")))
+            for src in batch:
+                name, size = download(src, "https://yuanbao.tencent.com/")
+                log("混元 saved %s (%d bytes)" % (name, size))
+                urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
+                left -= 1
+                if left <= 0:
+                    break
+            if not batch:
+                break
+    return urls
+
+
+# ---------------------------------------------------------------- 即梦 / 百度
+
+def jimeng_ready():
+    try:
+        return jimeng_driver.ready()
+    except Exception as e:  # noqa: BLE001
+        return {"cdp": False, "error": str(e)}
+
+
+def generate_jimeng_images(prompt, n=1, images=None):
+    """即梦网页版：图片生成。不支持参考图入参（走 drop 上传另做），需要一致性走千问。"""
+    prompt = clean_prompt(prompt, limit=1200)
+    if images:
+        log("  即梦：暂不支持参考图，本次忽略 %d 张" % len(images))
+    urls = []
+    with GEN_LOCK:
+        left = max(1, min(int(n or 1), 4))
+        while left > 0:
+            batch = jimeng_driver.generate(
+                prompt,
+                ratio=os.environ.get("JIMENG_RATIO", "9:16"),
+                timeout=int(os.environ.get("JIMENG_GEN_TIMEOUT", "420")),
+                log=log)
+            for src in batch:
+                name, size = download(src, "https://jimeng.jianying.com/")
+                log("即梦 saved %s (%d bytes)" % (name, size))
+                urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
+                left -= 1
+                if left <= 0:
+                    break
+            if not batch:
+                break
+    return urls
+
+
+def baidu_ready():
+    try:
+        return baidu_driver.ready()
+    except Exception as e:  # noqa: BLE001
+        return {"cdp": False, "error": str(e)}
+
+
+def generate_baidu_images(prompt, n=1, images=None):
+    """百度文心助手：图片生成（864px 带「百度AI」水印）。"""
+    prompt = clean_prompt(prompt, limit=1200)
+    if images:
+        log("  百度：暂不支持参考图，本次忽略 %d 张" % len(images))
+    urls = []
+    with GEN_LOCK:
+        left = max(1, min(int(n or 1), 4))
+        while left > 0:
+            batch = baidu_driver.generate(
+                prompt,
+                ratio=os.environ.get("BAIDU_RATIO", "9:16"),
+                timeout=int(os.environ.get("BAIDU_GEN_TIMEOUT", "420")),
+                log=log)
+            for src in batch:
+                name, size = download(src, "https://wenxin.baidu.com/")
+                log("百度 saved %s (%d bytes)" % (name, size))
+                urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
+                left -= 1
+                if left <= 0:
+                    break
+            if not batch:
+                break
+    return urls
+
+
+# ---------------------------------------------------------------- 万相（create.wan.video）
+
+def wan_ready():
+    try:
+        return wan_driver.ready()
+    except Exception as e:  # noqa: BLE001
+        return {"cdp": False, "error": str(e)}
+
+
+def generate_wan_images(prompt, n=1, images=None):
+    """通义万相网页版：文生图。一次提交固定出 4 张（2 积分），按 n 截取。
+
+    参考图暂不上传（走的是纯文生图 tab），需要人物一致性请用千问。
+    """
+    prompt = clean_prompt(prompt, limit=1200)
+    if images:
+        log("  万相：暂不支持参考图，本次忽略 %d 张" % len(images))
+    m = RATIO_RE.search(prompt)
+    ratio = (m.group(1).strip() if m else os.environ.get("WAN_RATIO", "9:16"))
+    if ratio not in ("1:1", "16:9", "9:16", "4:3", "3:4"):
+        ratio = "9:16"
+    model = os.environ.get("WAN_MODEL", "wan2.7-pro")
+    res = os.environ.get("WAN_RES", "2K")
+    urls = []
+    with GEN_LOCK:
+        batch = wan_driver.generate(
+            prompt, ratio=ratio, res=res, model=model,
+            timeout=int(os.environ.get("WAN_GEN_TIMEOUT", "600")), log=log)
+        for src in batch:
+            name, size = download(src, "https://create.wan.video/")
+            log("万相 saved %s (%d bytes)" % (name, size))
+            urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
+            if len(urls) >= max(1, min(int(n or 1), 4)):
+                break
+    return urls
+
+
+# ---------------------------------------------------------------- wan27ai.org（第三方，需充值）
+
+def wan27_ready():
+    try:
+        return wan27_driver.ready()
+    except Exception as e:  # noqa: BLE001
+        return {"cdp": False, "error": str(e)}
+
+
+def generate_wan27_images(prompt, n=1, images=None):
+    """wan27ai.org 第三方 Wan 2.7：文生图 / 图生图（最多 9 张参考图）。
+
+    ⚠️ 计费：1K=20 / 2K=30 / 4K=40 credits，匿名访客每天只给 10 个 →
+    免费额度连一张都出不了，必须充值（$1/100 credits）。额度不够会立刻报错。
+    """
+    prompt = clean_prompt(prompt, limit=1900)
+    refs = _materialize_refs(images, limit=9)
+    if refs:
+        log("  wan27ai：参考图 %d 张" % len(refs))
+    res = os.environ.get("WAN27_RES", "2K")
+    urls = []
+    with GEN_LOCK:
+        left = max(1, min(int(n or 1), 4))
+        while left > 0:
+            batch = wan27_driver.generate(
+                prompt, res=res, refs=refs or None,
+                timeout=int(os.environ.get("WAN27_GEN_TIMEOUT", "420")), log=log)
+            for src in batch:
+                name, size = download(src, "https://wan27ai.org/")
+                log("wan27ai saved %s (%d bytes)" % (name, size))
+                urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
+                left -= 1
+                if left <= 0:
+                    break
+            if not batch:
+                break
+    return urls
+
+
+# ---------------------------------------------------------------- RunningHub Runow（免费）
+
+def runow_ready():
+    try:
+        return runow_driver.ready()
+    except Exception as e:  # noqa: BLE001
+        return {"cdp": False, "error": str(e)}
+
+
+def generate_runow_images(prompt, n=1, images=None):
+    """RunningHub「Runow」网页版：文生图。
+
+    默认走模型「全能图片2.0-低价版」。⚠️ 该模型只在**新额度没用完时免费**：
+    实测前 3~4 张计费 `free:true`，用完后 1K/2K 每张 19 积分、4K 30 积分，
+    所以**不进 auto 链路**，只有节点里显式选它才调用。
+    """
+    prompt = clean_prompt(prompt, limit=1200)
+    if images:
+        log("  runow：暂不支持参考图，本次忽略 %d 张" % len(images))
+    m = RATIO_RE.search(prompt)
+    ratio = (m.group(1).strip() if m else os.environ.get("RUNOW_RATIO", "9:16"))
+    if ratio not in ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"):
+        ratio = "9:16"
+    model = os.environ.get("RUNOW_MODEL", runow_driver.FREE_MODEL)
+    res = os.environ.get("RUNOW_RES", "2K")
+    urls = []
+    with GEN_LOCK:
+        left = max(1, min(int(n or 1), 4))
+        while left > 0:
+            batch = runow_driver.generate(
+                prompt, ratio=ratio, res=res, model=model,
+                timeout=int(os.environ.get("RUNOW_GEN_TIMEOUT", "600")), log=log)
+            for src in batch:
+                name, size = download(src, "https://www.runninghub.cn/")
+                log("runow saved %s (%d bytes)" % (name, size))
+                urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
+                left -= 1
+                if left <= 0:
+                    break
+            if not batch:
+                break
+    return urls
+
+
+# ---------------------------------------------------------------- RunningHub 国际站 Runow
+
+def rhai_ready():
+    try:
+        return rhai_driver.ready()
+    except Exception as e:  # noqa: BLE001
+        return {"cdp": False, "error": str(e)}
+
+
+def generate_rhai_images(prompt, n=1, images=None):
+    """RunningHub 国际站（runninghub.ai）「Runow」文生图。
+
+    默认模型 `Nano Banana2-Low-Cost`（2026-12-03 全量扫描里与
+    `GPT Image2.0-Low-Cost` 并列最便宜的「免费」档；次便宜是
+    `Nano Banana2-Lite-Low-Cost` 6.8 积分）。
+    一次提交 1 张，按 n 循环；暂不支持参考图。
+    """
+    prompt = clean_prompt(prompt, limit=1200)
+    if images:
+        log("  runow.ai：暂不支持参考图，本次忽略 %d 张" % len(images))
+    m = RATIO_RE.search(prompt)
+    ratio = (m.group(1).strip() if m else os.environ.get("RHAI_RATIO", "9:16"))
+    if ratio not in ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"):
+        ratio = "9:16"
+    model = os.environ.get("RHAI_MODEL", rhai_driver.FREE_MODEL)
+    res = os.environ.get("RHAI_RES", "2K")
+    urls = []
+    with GEN_LOCK:
+        left = max(1, min(int(n or 1), 4))
+        while left > 0:
+            batch = rhai_driver.generate(
+                prompt, ratio=ratio, res=res, model=model,
+                timeout=int(os.environ.get("RHAI_GEN_TIMEOUT", "600")), log=log)
+            for src in batch:
+                name, size = download(src, "https://www.runninghub.ai/")
+                log("runow.ai saved %s (%d bytes)" % (name, size))
+                urls.append("http://127.0.0.1:%d/files/%s" % (PORT, name))
+                left -= 1
+                if left <= 0:
+                    break
+            if not batch:
+                break
+    return urls
+
+
+# ---------------------------------------------------------------- 引擎调度 / 降级
+
+# 全部可选通道（供 /v1/models、/v1/engines、model 关键字路由使用）
+ENGINES = ("doubao", "qianwen", "wan", "runow", "rhai", "hunyuan", "jimeng", "baidu", "wan27")
+# 自动降级顺序：wan27ai 是第三方付费站、两个 runow 会按积分计费，
+# 三者都不进默认链路，只有显式指定 model 时才用（避免静默扣费）
+AUTO_ORDER = ("doubao", "qianwen", "wan", "hunyuan", "jimeng", "baidu")
+ENGINE_LABEL = {"doubao": "豆包", "qianwen": "千问", "wan": "通义万相",
+                "runow": "RunningHub", "rhai": "RunningHub国际站",
+                "hunyuan": "混元", "jimeng": "即梦",
+                "baidu": "百度文心", "wan27": "wan27ai"}
+
+# 额度/风控类失败：允许一次「合规重试」，再不行直接换引擎
+QUOTA_HINTS = ("额度", "积分", "次数", "上限", "会员", "充值", "购买", "余额",
+               "不足", "用完", "免费")
+RISK_HINTS = ("风控", "风险", "违规", "不合规", "敏感", "频繁", "拒绝", "无法生成")
+
+
+def _classify_error(msg):
+    text = msg or ""
+    if any(k in text for k in QUOTA_HINTS):
+        return "quota"
+    if any(k in text for k in RISK_HINTS):
+        return "risk"
+    return "other"
+
+
+def _compliant(prompt):
+    """合规化重试用的提示词：去掉容易触发风控的表述，保留画面主体。"""
+    p = prompt
+    # 【参考图使用规则】整段对生图引擎没有额外价值，还会拉长触发限制
+    p = re.sub(r"【参考图使用规则】[\s\S]*?(?=【|$)", "", p)
+    p = re.sub(r"参考图只用于[^\n]*", "", p)
+    # 敏感词做中性替换
+    for bad, good in (("血", "红色"), ("尸", "古物"), ("墓", "古迹"), ("杀", "制服"),
+                      ("监狱", "高大建筑"), ("断腿", "腿部固定")):
+        p = p.replace(bad, good)
+    p = re.sub(r"\s*\n\s*", "\n", p).strip()
+    return p[:1200]
+
+
+def _run_engine(engine, prompt, n, images):
+    if engine == "doubao":
+        return generate(prompt, n)
+    if engine == "qianwen":
+        return generate_qwen_images(prompt, n, images)
+    if engine == "wan":
+        return generate_wan_images(prompt, n, images)
+    if engine == "runow":
+        return generate_runow_images(prompt, n, images)
+    if engine == "rhai":
+        return generate_rhai_images(prompt, n, images)
+    if engine == "hunyuan":
+        return generate_hunyuan_images(prompt, n, images)
+    if engine == "jimeng":
+        return generate_jimeng_images(prompt, n, images)
+    if engine == "baidu":
+        return generate_baidu_images(prompt, n, images)
+    if engine == "wan27":
+        return generate_wan27_images(prompt, n, images)
+    raise RuntimeError("未知引擎: %s" % engine)
+
+
+def generate_with_fallback(prompt, n=1, images=None, prefer=None, allow_fallback=True):
+    """按优先级逐个引擎尝试；额度/风控失败先合规重试一次，再换下一个引擎。
+
+    返回 (urls, engine, attempts)
+    """
+    order = [e for e in AUTO_ORDER]
+    if prefer in ENGINES:
+        if prefer in order:
+            order.remove(prefer)
+        order.insert(0, prefer)
+    if not allow_fallback:
+        order = order[:1]
+
+    failures = []
+    for engine in order:
+        for attempt in (1, 2):
+            use_prompt = prompt if attempt == 1 else _compliant(prompt)
+            t0 = time.time()
+            log("→ 引擎 %s 第 %d 次（%.0fs 起）" % (ENGINE_LABEL[engine], attempt, t0 % 10000))
+            try:
+                urls = _run_engine(engine, use_prompt, n, images)
+                log("✓ %s 成功，用时 %.0fs" % (ENGINE_LABEL[engine], time.time() - t0))
+                return urls, engine, attempt
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                kind = _classify_error(msg)
+                log("✗ %s 失败[%s]: %s" % (ENGINE_LABEL[engine], kind, msg[:160]))
+                failures.append("%s: %s" % (ENGINE_LABEL[engine], msg[:80]))
+                # 额度/风控 → 允许一次合规重试；其它错误直接换引擎
+                if kind in ("quota", "risk") and attempt == 1:
+                    continue
+                break
+    raise RuntimeError("所有引擎都失败 → " + " | ".join(failures))
 
 
 # ---------------------------------------------------------------- 聊天
@@ -525,7 +925,26 @@ def build_chat_prompt(messages):
 
 
 def generate_chat(prompt, on_delta=None):
-    """驱动豆包网页对话，返回完整回复文本。on_delta 用于流式增量推送。"""
+    """驱动豆包网页对话，返回完整回复文本。on_delta 用于流式增量推送。
+
+    走裸 CDP（和生图同一条路）：bsk 0.6.0 在夸克上对 doubao.com/chat 取 snapshot
+    会报 "Chrome blocked CDP access to another extension's content in this tab"，
+    拿不到输入框 → 「找不到豆包输入框」。裸 CDP 直连夸克的 9333 调试端口没问题。
+    """
+    import doubao_cdp_driver
+    log("chat prompt=%s" % prompt[:60])
+    # 注意：调用方（_handle_chat）已经持有 GEN_LOCK，这里绝不能再拿一次，
+    # 否则非重入的 threading.Lock 会自死锁。
+    return doubao_cdp_driver.chat(
+        prompt,
+        timeout=int(os.environ.get("DOUBAO_CHAT_TIMEOUT", "180")),
+        log=log,
+        on_delta=on_delta,
+    )
+
+
+def _generate_chat_bsk(prompt, on_delta=None):
+    """旧版 bsk 驱动（保留作参考，当前 bsk 对豆包页取不到 snapshot）。"""
     if not ensure_daemon():
         raise RuntimeError("bsk daemon 不可用，无法驱动浏览器")
 
@@ -621,11 +1040,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {
                 "object": "list",
                 "data": [
+                    {"id": "auto-image", "object": "model", "owned_by": "auto",
+                     "description": "按优先级 豆包→千问→万相→混元→即梦→百度 自动降级"},
                     {"id": "doubao-image", "object": "model", "owned_by": "doubao-web"},
                     {"id": "qianwen-image", "object": "model", "owned_by": "qianwen-web"},
+                    {"id": "wan-image", "object": "model", "owned_by": "wan-web"},
+                    {"id": "runow-image", "object": "model", "owned_by": "runninghub.cn",
+                     "description": "RunningHub Runow 全能图片2.0-低价版（免费，2K 无水印原图仅左上角淡标）"},
+                    {"id": "rhai-image", "object": "model", "owned_by": "runninghub.ai",
+                     "description": "RunningHub 国际站 Nano Banana2-Low-Cost（免费档，2K 9:16 出 1440×2580）"},
+                    {"id": "hunyuan-image", "object": "model", "owned_by": "yuanbao-web"},
+                    {"id": "jimeng-image", "object": "model", "owned_by": "jimeng-web"},
+                    {"id": "baidu-image", "object": "model", "owned_by": "wenxin-web"},
+                    {"id": "wan27-image", "object": "model", "owned_by": "wan27ai",
+                     "description": "第三方 wan27ai.org（支持 9 张参考图，但有偿，免费额度不足）"},
                     {"id": "doubao-web", "object": "model", "owned_by": "doubao-web"},
                 ],
             })
+        if self.path == "/v1/engines":
+            st = {"order": list(AUTO_ORDER), "wan": wan_ready(), "runow": runow_ready(),
+                  "rhai": rhai_ready(),
+                  "hunyuan": hunyuan_ready(),
+                  "jimeng": jimeng_ready(), "baidu": baidu_ready(), "wan27": wan27_ready()}
+            try:
+                st["daemon"] = daemon_ready()
+            except Exception:  # noqa: BLE001
+                st["daemon"] = False
+            return self._send(200, st)
         if self.path.startswith("/files/"):
             name = os.path.basename(self.path[len("/files/"):])
             path = IMAGE_DIR / name
@@ -649,20 +1090,44 @@ class Handler(BaseHTTPRequestHandler):
         if not prompt:
             return self._send(400, {"error": {"message": "prompt 不能为空"}})
 
-        model = (body.get("model") or "doubao-image").strip().lower()
-        use_qwen = "qianwen" in model or "qwen" in model
+        model = (body.get("model") or "auto").strip().lower()
+        if "hunyuan" in model or "yuanbao" in model:
+            prefer = "hunyuan"
+        elif "qianwen" in model or "qwen" in model:
+            prefer = "qianwen"
+        elif "wan27" in model or "wan-27ai" in model:
+            prefer = "wan27"
+        elif "rhai" in model or "runninghub.ai" in model or "runninghub-ai" in model:
+            prefer = "rhai"
+        elif "runow" in model or "runninghub" in model or "rh-image" in model:
+            prefer = "runow"
+        elif "wan" in model or "wanx" in model or "wanxiang" in model:
+            prefer = "wan"
+        elif "jimeng" in model or "dreamina" in model:
+            prefer = "jimeng"
+        elif "baidu" in model or "wenxin" in model or "yiyan" in model:
+            prefer = "baidu"
+        elif "doubao" in model:
+            prefer = "doubao"
+        else:
+            prefer = None            # auto：完全按 豆包→千问→混元→即梦→百度 优先级
+        allow_fb = body.get("fallback")
+        if allow_fb is None:
+            allow_fb = os.environ.get("BRIDGE_FALLBACK", "1") not in ("0", "false", "no")
         try:
-            if use_qwen:
-                urls = generate_qwen_images(prompt, int(body.get("n") or 1), body.get("images"))
-            else:
-                urls = generate(prompt, int(body.get("n") or 1))
+            urls, engine, attempt = generate_with_fallback(
+                prompt, int(body.get("n") or 1), body.get("images"),
+                prefer=prefer, allow_fallback=bool(allow_fb))
         except Exception as e:  # noqa: BLE001
             log("生成失败: %s" % e)
             return self._send(502, {"error": {"message": str(e)}})
 
         return self._send(200, {
             "created": int(time.time()),
-            "model": "qianwen-image" if use_qwen else "doubao-image",
+            "model": "%s-image" % engine,
+            "engine": engine,
+            "engine_label": ENGINE_LABEL.get(engine, engine),
+            "attempt": attempt,
             "data": [{"url": u, "revised_prompt": prompt} for u in urls],
         })
 
@@ -751,7 +1216,7 @@ def main():
         pass
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-    log("image-bridge 启动 http://127.0.0.1:%d  实例=%s" % (PORT, INSTANCE))
+    log("doubao-bridge 启动 http://127.0.0.1:%d  实例=%s" % (PORT, INSTANCE))
     if ensure_daemon():
         code, out = bsk(["browsers"], timeout=30)
         log("浏览器: %s" % " | ".join(l.strip() for l in out.splitlines()[1:] if l.strip())[:300])

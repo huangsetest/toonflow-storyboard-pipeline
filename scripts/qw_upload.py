@@ -9,7 +9,12 @@ import os
 import subprocess
 import sys
 
-from PIL import Image
+# PIL 只在真正缩放时才需要；桥接的千问通道已改走 CDP，不依赖它。
+# 所以这里惰性导入，避免没装 Pillow 时整个桥接启动失败。
+try:  # noqa: SIM105
+    from PIL import Image
+except Exception:  # noqa: BLE001
+    Image = None
 
 BSK = ["bsk", "evaluate"]
 CHUNK = 24000
@@ -25,14 +30,23 @@ def ev(session, script):
 
 
 def prep(path, max_side=768):
-    im = Image.open(path).convert("RGB")
-    w, h = im.size
-    scale = min(1.0, max_side / max(w, h))
-    if scale < 1.0:
-        im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
-    buf = io.BytesIO()
-    im.save(buf, "JPEG", quality=85, optimize=True)
-    return buf.getvalue(), "image/jpeg", "ref.jpg"
+    """返回 (bytes, mime, filename)。有 PIL 就缩放压缩，没有就读原图直传。"""
+    if Image is not None:
+        im = Image.open(path).convert("RGB")
+        w, h = im.size
+        scale = min(1.0, max_side / max(w, h))
+        if scale < 1.0:
+            im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=85, optimize=True)
+        return buf.getvalue(), "image/jpeg", "ref.jpg"
+
+    with open(path, "rb") as f:
+        data = f.read()
+    ext = os.path.splitext(path)[1].lower()
+    mime = {".png": "image/png", ".webp": "image/webp", ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg"}.get(ext, "image/png")
+    return data, mime, "ref" + (ext or ".png")
 
 
 def upload(session, path, max_side=768):
