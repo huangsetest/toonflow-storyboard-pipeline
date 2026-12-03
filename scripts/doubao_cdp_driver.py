@@ -16,8 +16,10 @@ import quark_cdp as cdp
 DOUBAO_CHAT = "https://www.doubao.com/chat/"
 LOAD_TIMEOUT = 45
 POLL_TIMEOUT = 300
+# ⚠️ 这些词必须够精确：豆包页面底部有「免费额度」之类的推广文案，
+# 用「额度」「违规」这种宽泛词会误判成错误。2026-12-03 收紧过。
 _ERR_HINTS = ("服务访问频繁", "系统繁忙", "生成失败", "内容不合规", "请稍后重试",
-              "额度", "次数已用完", "风控", "违规")
+              "额度不足", "次数已用完", "触发风控", "违规内容", "登录已过期")
 
 
 def _is_doubao(t):
@@ -48,22 +50,50 @@ def _probe(tab):
     return bool(d.get("e")), logged
 
 
+def wait_editor(tab, timeout=25, log=None):
+    """等豆包输入框出现且可见。返回 True/False。
+
+    ⚠️ 必须轮询等待，不能一次查询就下结论。实测（2026-12-03）：
+    - 导航到 /chat/ 后输入框要 **6.3 秒** 才挂载（其间 has=false）
+    - 点「新对话」按钮后输入框会在 **t=+2.4s 消失、+2.8s 才回来**
+    所以任何「查一次没有就报错」的写法都会随机翻车。
+    """
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            ok = tab.eval(
+                "(()=>{const e=document.querySelector('[contenteditable=\"true\"]');"
+                "return !!(e&&e.offsetParent)})()")
+            if ok:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.5)
+    if log:
+        log("  豆包：等待输入框 %.0fs 未出现" % timeout)
+    return False
+
+
 def _tab(log):
-    """复用已登录豆包标签；没有就新建。"""
-    for t in cdp.targets():
-        if _is_doubao(t):
-            try:
-                tab = cdp.Tab(t["webSocketDebuggerUrl"], timeout=15)
-                ok, logged = _probe(tab)
-                if ok and logged:
-                    return tab, t["id"]
-                tab.close()
-            except Exception:  # noqa: BLE001
-                continue
+    """复用已登录豆包标签；没有就新建。
+
+    优先挑 URL 已经是 /chat/ 首页的那个（省一次导航，也避开旧会话页的输入框重建竞态）。
+    """
+    cands = [t for t in cdp.targets() if _is_doubao(t)]
+    cands.sort(key=lambda t: 0 if (t.get("url") or "").rstrip("/").endswith("/chat") else 1)
+    for t in cands:
+        try:
+            tab = cdp.Tab(t["webSocketDebuggerUrl"], timeout=15)
+            ok, logged = _probe(tab)
+            if ok and logged:
+                return tab, t["id"]
+            tab.close()
+        except Exception:  # noqa: BLE001
+            continue
     t = cdp.new_tab(DOUBAO_CHAT)
     log("  豆包：新建标签页 %s" % t["id"][:8])
     tab = cdp.Tab(t["webSocketDebuggerUrl"], timeout=25)
-    if not _probe(tab)[0]:
+    if not wait_editor(tab, timeout=40, log=log):
         raise RuntimeError("豆包输入框未出现（页面加载失败/未登录）")
     return tab, t["id"]
 
@@ -71,35 +101,23 @@ def _tab(log):
 def _new_chat(tab, log):
     """开一个干净的新对话。
 
-    ⚠️ 不能只点「新对话」按钮：实测点完 URL 仍是旧会话 id（.../chat/<数字>），
-    历史消息和上一轮残留的输入框内容都还在，提示词会跟历史黏成一条超长消息，
-    豆包直接不回复。必须**导航**到 /chat/ 首页拿全新会话。
+    ⚠️ 三条实测结论（别再改回去）：
+    1) 点「新对话」按钮**不换会话** —— 实测点完 URL 仍是旧 `chat/<数字>`，
+       历史消息和输入框残留都还在，多轮提示词会黏成一条超长消息。
+       → 必须**导航**到 /chat/ 首页拿全新会话。
+    2) 导航后输入框要 **6 秒左右** 才挂载 → 必须轮询等待（wait_editor）。
+    3) 点「新对话」按钮后豆包会短暂卸载再重建输入框（实测 t=+2.4s 消失、+2.8s 回来）
+       → **绝不点那个按钮**，导航本身已经是全新会话，点击只会制造竞态窗口。
+       （2026-12-03 就是在这里随机翻车的：sleep(2) 恰好撞进消失窗口，
+         报「豆包输入框未找到」。）
     """
     try:
         tab.goto(DOUBAO_CHAT)
-        time.sleep(1.5)
-        # 等输入框出现（页面是 SPA，导航后需要一点时间挂载）
-        for _ in range(20):
-            try:
-                if tab.eval("!!document.querySelector('[contenteditable=\"true\"]')"):
-                    break
-            except Exception:  # noqa: BLE001
-                pass
-            time.sleep(1)
-        else:
-            raise RuntimeError("豆包输入框未出现（页面加载失败/未登录）")
-        # 兜底再点一次「新对话」，确保落到空白会话
-        try:
-            tab.eval(
-                "(()=>{const b=[...document.querySelectorAll('[data-testid],button,div[role=button]')]"
-                ".find(e=>/^新对话/.test((e.innerText||'').trim().replace(/\\s+/g,' '))&&e.offsetParent!==null);"
-                "if(b){b.click();return 'OK'}return 'NONE'})()")
-            time.sleep(2)
-        except Exception:  # noqa: BLE001
-            pass
-        log("  豆包：已开新对话")
     except Exception as e:  # noqa: BLE001
         raise RuntimeError("豆包新对话打开失败: %s" % e)
+    if not wait_editor(tab, timeout=40, log=log):
+        raise RuntimeError("豆包输入框未出现（页面加载失败/未登录）")
+    log("  豆包：已开新对话")
 
 
 def _imgs(tab):
@@ -144,6 +162,9 @@ def _upload_refs(tab, paths, log):
 
 
 def _fill_and_send(tab, prompt, log):
+    # ⚠️ 必须轮询等输入框：豆包会短暂卸载再重建它（见 wait_editor 注释）
+    if not wait_editor(tab, timeout=25, log=log):
+        raise RuntimeError("豆包输入框未找到（等待 25 秒仍未出现）")
     ok = tab.eval(
         "(()=>{const e=document.querySelector('[contenteditable=\"true\"]');"
         "if(!e)return 'NO_EDITOR';e.focus();return 'OK'})()")
@@ -161,21 +182,32 @@ def _fill_and_send(tab, prompt, log):
     time.sleep(0.3)
     tab.send("Input.insertText", text=prompt)
     time.sleep(0.8)
-    sent = tab.eval(
-        "(()=>{const b=[...document.querySelectorAll('button')]"
-        ".find(x=>x.getAttribute('aria-label')==='发送');"
-        "if(!b||b.disabled)return 'NO_SEND';"
-        "for(const t of ['pointerdown','mousedown','pointerup','mouseup','click'])"
-        "{b.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true,view:window}))}"
-        "return 'SENT'})()")
-    if "SENT" not in sent:
-        # 兜底：回车
+    # 发送按钮：等它出现且 enabled（点按钮才是可靠发送方式，ProseMirror 里 Enter 会被当换行）
+    sent = ""
+    for _ in range(20):
+        sent = tab.eval(
+            "(()=>{const b=[...document.querySelectorAll('button')]"
+            ".find(x=>x.getAttribute('aria-label')==='发送');"
+            "if(!b)return 'NO_BTN';if(b.disabled)return 'DISABLED';"
+            "for(const t of ['pointerdown','mousedown','pointerup','mouseup','click'])"
+            "{b.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true,view:window}))}"
+            "return 'SENT'})()")
+        if sent == "SENT":
+            break
+        time.sleep(0.5)
+    if sent != "SENT":
+        # 兜底：焦点在编辑器上时派发完整 Enter 键序列（keydown + keypress + keyup）
+        log("  豆包：发送按钮不可用(%s)，回退键盘 Enter" % (sent or "?"))
         tab.eval(
             "(()=>{const e=document.querySelector('[contenteditable=\"true\"]');"
-            "e.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));return 'E'})()")
+            "if(!e)return 'NO';e.focus();"
+            "for(const t of ['keydown','keypress','keyup'])"
+            "{e.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,"
+            "which:13,charCode:13,bubbles:true,cancelable:true}))}"
+            "return 'E'})()")
     log("  豆包：已点发送")
     # 确认输入框清空
-    for _ in range(5):
+    for _ in range(15):
         time.sleep(1)
         n = tab.eval(
             "(()=>{const e=document.querySelector('[contenteditable=\"true\"]');"
@@ -231,15 +263,8 @@ def _ai_msgs(tab):
         return []
 
 
-def chat(prompt, timeout=180, log=print, on_delta=None):
-    """豆包网页版对话 —— 裸 CDP 直连。
-
-    bsk 0.6.0 在夸克上对 doubao.com/chat 取 snapshot 会报
-    "Chrome blocked CDP access to another extension's content in this tab"，
-    拿不到输入框，所以对话也必须走裸 CDP（和生图同一条路）。
-
-    on_delta(delta) 用于流式增量推送。
-    """
+def _chat_once(prompt, timeout, log, on_delta):
+    """跑一轮豆包网页对话（内部用，不直接调）。"""
     tab, tid = _tab(log)
     try:
         _new_chat(tab, log)
@@ -285,6 +310,44 @@ def chat(prompt, timeout=180, log=print, on_delta=None):
             tab.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+def chat(prompt, timeout=180, log=print, on_delta=None, retries=1):
+    """豆包网页版对话 —— 裸 CDP 直连。
+
+    bsk 0.6.0 在夸克上对 doubao.com/chat 取 snapshot 会报
+    "Chrome blocked CDP access to another extension's content in this tab"，
+    拿不到输入框，所以对话也必须走裸 CDP（和生图同一条路）。
+
+    on_delta(delta) 用于流式增量推送。
+
+    retries：失败重试次数。**只在还没往客户端推过任何内容时才重试**，
+    否则会重复推送同一段文字。
+    """
+    pushed = {"n": 0}
+
+    def _push(delta):
+        if not delta:
+            return
+        pushed["n"] += len(delta)
+        if on_delta:
+            on_delta(delta)
+
+    err = None
+    for attempt in range(retries + 1):
+        try:
+            return _chat_once(prompt, timeout, log, _push)
+        except Exception as e:  # noqa: BLE001
+            err = e
+            if pushed["n"]:
+                # 已经推过内容给客户端了，重试会造成重复，直接抛
+                raise
+            if attempt < retries:
+                log("  豆包：第 %d 次尝试失败（%s），重试" % (attempt + 1, e))
+                time.sleep(3)
+            else:
+                log("  豆包：第 %d 次尝试失败（%s）" % (attempt + 1, e))
+    raise err
 
 
 def generate(prompt, timeout=POLL_TIMEOUT, log=print, refs=None):

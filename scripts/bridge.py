@@ -679,15 +679,17 @@ def runow_ready():
 
 
 def generate_runow_images(prompt, n=1, images=None):
-    """RunningHub「Runow」网页版：文生图。
+    """RunningHub「Runow」网页版：文生图 / 参考图生图（最多 6 张）。
 
     默认走模型「全能图片2.0-低价版」。⚠️ 该模型只在**新额度没用完时免费**：
     实测前 3~4 张计费 `free:true`，用完后 1K/2K 每张 19 积分、4K 30 积分，
     所以**不进 auto 链路**，只有节点里显式选它才调用。
+    参考图上传后站点按「图片 1/图片 2…」编号，提示词写 {{ref 1}} 可精确引用。
     """
     prompt = clean_prompt(prompt, limit=1200)
-    if images:
-        log("  runow：暂不支持参考图，本次忽略 %d 张" % len(images))
+    refs = _materialize_refs(images, limit=6)
+    if refs:
+        log("  runow：参考图 %d 张" % len(refs))
     m = RATIO_RE.search(prompt)
     ratio = (m.group(1).strip() if m else os.environ.get("RUNOW_RATIO", "9:16"))
     if ratio not in ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"):
@@ -699,7 +701,7 @@ def generate_runow_images(prompt, n=1, images=None):
         left = max(1, min(int(n or 1), 4))
         while left > 0:
             batch = runow_driver.generate(
-                prompt, ratio=ratio, res=res, model=model,
+                prompt, ratio=ratio, res=res, model=model, refs=refs or None,
                 timeout=int(os.environ.get("RUNOW_GEN_TIMEOUT", "600")), log=log)
             for src in batch:
                 name, size = download(src, "https://www.runninghub.cn/")
@@ -723,16 +725,17 @@ def rhai_ready():
 
 
 def generate_rhai_images(prompt, n=1, images=None):
-    """RunningHub 国际站（runninghub.ai）「Runow」文生图。
+    """RunningHub 国际站（runninghub.ai）「Runow」文生图 / 参考图生图。
 
     默认模型 `Nano Banana2-Low-Cost`（2026-12-03 全量扫描里与
     `GPT Image2.0-Low-Cost` 并列最便宜的「免费」档；次便宜是
     `Nano Banana2-Lite-Low-Cost` 6.8 积分）。
-    一次提交 1 张，按 n 循环；暂不支持参考图。
+    一次提交 1 张，按 n 循环；参考图最多 6 张。
     """
     prompt = clean_prompt(prompt, limit=1200)
-    if images:
-        log("  runow.ai：暂不支持参考图，本次忽略 %d 张" % len(images))
+    refs = _materialize_refs(images, limit=6)
+    if refs:
+        log("  runow.ai：参考图 %d 张" % len(refs))
     m = RATIO_RE.search(prompt)
     ratio = (m.group(1).strip() if m else os.environ.get("RHAI_RATIO", "9:16"))
     if ratio not in ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"):
@@ -744,7 +747,7 @@ def generate_rhai_images(prompt, n=1, images=None):
         left = max(1, min(int(n or 1), 4))
         while left > 0:
             batch = rhai_driver.generate(
-                prompt, ratio=ratio, res=res, model=model,
+                prompt, ratio=ratio, res=res, model=model, refs=refs or None,
                 timeout=int(os.environ.get("RHAI_GEN_TIMEOUT", "600")), log=log)
             for src in batch:
                 name, size = download(src, "https://www.runninghub.ai/")
@@ -932,7 +935,7 @@ def generate_chat(prompt, on_delta=None):
     拿不到输入框 → 「找不到豆包输入框」。裸 CDP 直连夸克的 9333 调试端口没问题。
     """
     import doubao_cdp_driver
-    log("chat prompt=%s" % prompt[:60])
+    log("chat prompt(%d字)=%s" % (len(prompt), prompt[:300].replace("\n", " ⏎ ")))
     # 注意：调用方（_handle_chat）已经持有 GEN_LOCK，这里绝不能再拿一次，
     # 否则非重入的 threading.Lock 会自死锁。
     return doubao_cdp_driver.chat(
