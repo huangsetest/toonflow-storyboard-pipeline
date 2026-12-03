@@ -465,3 +465,243 @@ Runow 是 RunningHub 的新版编辑器（React，自研 `qcv2-*` 类名，不�
   用 `-files.`/`/qc/` 这种宽前缀会把推荐图当结果（实测 7 秒就"出图"的假成功）。
 - 内部接口同样 `403 TOKEN_MISSION`（`uc/getUserInfo` 也是），走不了。
   账户余额可从 `localStorage.userInfo` 读：`pointBalance`（积分）、`walletInfo.balance`（钱包）。
+
+---
+
+## 十三、RunningHub 参考图上传（.cn 与 .ai 通用，2026-12-03 打通）
+
+两条 runow 通道最初**只做了文生图**，节点里挂的参考图会被桥接层直接丢弃
+（`bridge.py` 里写着「暂不支持参考图，本次忽略 N 张」）。现已补齐，最多 6 张。
+
+### 页面结构（qcv2 组件）
+
+| 元素 | 选择器 | 说明 |
+|---|---|---|
+| 参考图槽（项目页/对话页） | `.qcv2-direct-attachment-source`（aria-label=参考图） | 首页没有这个按钮 |
+| 添加附件（首页） | `[aria-label="添加附件"]` | 首页创作区专用 |
+| 下拉菜单容器 | `.qcv2-hero-attachment-menu` | 项：本地上传 / 从资源选择 / 从画布选择 |
+| 已选参考图 | `.qcv2-ref-preview` | 每张一个，`data-reference-order-item` |
+| 编号徽标 | `.qcv2-ref-kind-mark` | 文案「图片 1」「图片 2」… |
+| 删除按钮 | `button[aria-label="清除参考图"]` | 生成前必须清空旧图 |
+
+### 三个致命坑
+
+1. **按钮只认 JS `.click()`，不认 CDP 真实鼠标事件。**
+   用 `Input.dispatchMouseEvent` 点「参考图」/「添加附件」在本机经常没反应
+   （页面未聚焦时落点会偏，`aria-expanded` 一直是 false）。改成
+   `document.querySelector(sel).click()` 立刻稳定弹出菜单。
+   —— 注意这与豆包/万相相反，那两个必须真实鼠标事件。
+
+2. **直接对 `input[data-qcv2-local-reference-input]` 调 `DOM.setFileInputFiles` 会静默失败。**
+   返回 `{}` 不报错，但 `files.length` 永远是 0（换成 objectId / nodeId / backendNodeId 都一样；
+   新建一个同属性 input 插到同位置却正常 → 是站点对这个真实 input 有特殊处理）。
+   必须让站点自己 click 出**系统文件对话框**，再往 chooser 的节点上塞：
+   ```python
+   tab.send("Page.enable")
+   tab.send("Page.setInterceptFileChooserDialog", enabled=True)
+   js_click(附件按钮) → js_click("本地上传")
+   ev = tab.wait_event("Page.fileChooserOpened")        # 拿 backendNodeId
+   tab.send("DOM.setFileInputFiles", files=paths, backendNodeId=ev["backendNodeId"])
+   tab.send("Page.setInterceptFileChooserDialog", enabled=False)
+   ```
+   `quark_cdp.Tab` 为此新增了 **事件收集**：`send()` 里把无 id 的 CDP 消息
+   append 到 `self.events`，配 `wait_event(method, timeout)`（借一次无害
+   `Runtime.evaluate` 把积压消息读出来）—— 否则 fileChooserOpened 会被丢掉。
+
+3. **用 dispatchEvent 伪造 change 不行。** 手动
+   `new DataTransfer()` + `input.files = dt.files` + `dispatchEvent(new Event('change'))`
+   能让 files 短暂变成 1，但站点 handler 会立刻清空且**不上传**（要求 trusted 事件）。
+
+### 计费差异（重要）
+
+- 带参考图（图生图）比纯文生图**贵**：.ai 站 `Nano Banana2-Low-Cost` 文生图是免费档，
+  带参考图提交要 **18.36 积分**（余额 11.64 时直接弹「提交失败｜积分不足」）。
+- .cn 站 `全能图片2.0-低价版` 带参考图实测仍 **19 积分/张**，出图 117~132 秒
+  （比纯文生的 35~40 秒慢很多，因为要先传图 + 图生图推理）。
+- 失败判定必须分两档：`提交失败|积分不足|余额不足|Insufficient` 立刻报错；
+  `生成失败|任务失败|内容违规…` 要等提交后 20 秒再判，否则会被页面里**历史失败任务标题**误伤
+  （实测出现过提交 5 秒就报「生成失败」的假失败）。
+
+### 验证记录
+
+用 `assets/_chk_资产07.jpg`（两只黑行李箱 + 一袋铜钱 + 青花瓶/碗/瓷罐摊在蓝布上）
+作参考图，提示词只写「严格按参考图里的物品摆放…放到雪村木屋前」，
+输出把 11 件器物一件不差地复现并正确换了场景 → 参考图确实生效，不是靠提示词硬编。
+
+---
+
+## 十四、桥接「老是弹黑框」：不是重启，是 /health 里调 bsk（2026-12-03）
+
+症状：白天用着，每隔十几分钟甚至每 20 秒闪一个黑色控制台窗口，任务管理器里
+`python.exe` 越攒越多（实测同时 3 个 bridge，端口只被其中一个占着）。
+
+根因是三个坑叠在一起：
+
+1. **`/health` 里同步跑 bsk（最长 20 秒）**
+   `do_GET("/health")` 返回 `daemon_ready()`，里面是 `subprocess.run(bsk status)`。
+   生成图片时 daemon 忙，这个调用要十几秒 → 探针 6 秒超时 → 看门狗判定服务死了
+   → 拉起新 bridge。老 bridge 还占着 8095，新 bridge 绑不上端口就变僵尸。
+   **修法**：health 只返回 20 秒内的缓存值（`daemon_ready(cached_only=True)`），
+   永不阻塞；实测从 20s 降到 **1~24ms**。
+
+2. **无控制台进程调 console 程序 = Windows 新开一个控制台窗口**
+   bridge 由看门狗用 `DETACHED_PROCESS`（或计划任务的 pythonw）拉起，本身**没有控制台**。
+   此时 `subprocess.run(["bsk.exe", ...])` 不设 `creationflags`，
+   系统会给 bsk.exe **分配一个新控制台** → 每调一次闪一次黑框。
+   **修法**：`NO_WINDOW = 0x08000000`（CREATE_NO_WINDOW），
+   `bridge.py` 的 `bsk()`、`ensure_daemon()` 和 `qw_upload.py` 的 `ev()` 全部加上。
+   注意 DETACHED_PROCESS 不等于子进程也没窗口，必须逐个 subprocess 显式设。
+
+3. **拉起前不看端口**
+   看门狗只要探测失败就 spawn，不管 8095 是不是已经有人监听。
+   **修法**：`spawn_bridge()` 先 `socket.create_connection(("127.0.0.1", 8095))`，
+   端口通就直接算恢复、不再拉起；失败判定改成连续 3 次（20s×3）、探针超时放宽到 12s；
+   冷启动时端口没人就立刻拉一次，不用干等 90 秒。
+
+顺带：`start-bridge.cmd` 原来写的是 `start /min python.exe bridge.py`，
+会在任务栏留一个**最小化的黑框**且绕过了看门狗。现在改成
+`start "" /b wscript.exe 启动桥接.vbs`，VBS 用 `WScript.Shell.Run(..., 0, False)`
+隐藏拉起 `pythonw.exe watchdog.py`，全程无窗口。
+
+装法：计划任务 `DoubaoBridgeWatchdog`（Boot + Logon 双触发，MultipleInstances=IgnoreNew）
+执行 `python.exe "watchdog.py"`，工作目录 `C:\doubao-bridge`，不需要手工启动。
+排查命令：`Get-NetTCPConnection -LocalPort 8095 -State Listen`、
+`Get-CimInstance Win32_Process | ? {$_.CommandLine -match 'watchdog|doubao-bridge'}`。
+
+---
+
+## 十五、百度文心「输入框未出现」：2026-12-03 下午改版（输入框分两套）
+
+症状：Toonflow 选百度文心生图，几十秒后报
+`百度输入框未出现（页面加载失败/未登录）`，但浏览器里 wenxin.baidu.com 明明登录着、
+历史记录都在。日志形如：`百度：新建标签页 XXXX` → 45 秒后失败。
+
+根因：百度把页面拆成了**两套输入框**，driver 只认老的：
+
+| 状态 | 输入框 | 是否有 `#ci-editor` |
+|---|---|---|
+| 首页 / 对话模式 | `textarea#chat-textarea.ci-textarea` | **没有** |
+| 图片生成模式（点过「图片生成」） | `#ci-editor[contenteditable]` | 有 |
+
+老代码是「先等 `#ci-editor` 就绪 → 再点图片生成」，顺序正好反了：
+首页永远等不到 `#ci-editor`，45 秒超时报「输入框未出现」。
+
+现在的流程（`baidu_driver.py`）：
+
+1. `_wait_ready` 认**任一**输入框（`#ci-editor` 或 `#chat-textarea`）就算页面就绪。
+2. `_ensure_image_mode`：底部工具栏的「图片生成」比输入框**晚约 2 秒**渲染，
+   必须轮询等它出现（16×0.8s）再点，且要用**真实鼠标事件**（坐标点击）；
+   JS `.click()` 会点到外层 `.ci-capsule-layout` 容器，无效。
+3. 点完等 `.ci-prefix[data-function-type="photo_editing"]` 或 `#ci-editor` 出现，确认切成功。
+4. 提交后页面会跳到 `https://wenxin.baidu.com/search/<id>?enter_type=chat_url`（会话页）。
+   会话页里也有图片模式工具栏，但**不要复用会话页标签**（可能是纯对话会话，没有入口），
+   `_is_home()` 只复用 URL 恰好是 `https://wenxin.baidu.com` 的首页标签；
+   新开的标签用完才 `tab.close()`（`_tab` 返回 `own` 标志）。
+
+**比例必须显式设**：不设就是 16:9（实测 1280×720 横图），分镜要竖图会全部废掉。
+入口：`.ci-filter-trigger[title="比例"]` → 点开面板 → `.draw-ratio-content-item`
+（文本 `16:9 / 4:3 / 1:1 / 3:4 / 9:16`）。注意 trigger 是 **toggle**，
+重复点会关掉面板，所以打开后要轮询 `items>0` 再点选项，不能用 hover（hover 不展开）。
+
+实测数据（2026-12-03 16:15）：9:16 出图 **720×1280 / 90KB**，16:9 出图 1280×720 /160KB，
+一次提交固定 **4 张**，24~29 秒出图，整条链路（含新建标签页）**66 秒**。
+成图 URL 仍认 `fm=3086&app=3086`（带 `wm=1,baiduai3` 水印）；
+页面里另有 `fm=3028&app=3028` 的推荐图，**不能**当结果，否则会抓到别人的图。
+
+## 十六、new-api 浏览器打不开 + 500 根因（2026-12-03 下午）
+
+### A. 「浏览器打不开」= 首屏 5.18MB 静态资源 + 单连接限速，不是服务挂了
+
+现象：夸克/Chrome 打开 `http://192.210.174.165:3001` 要 **14.3 秒**，
+页面卡在「加载中...」，`document.getElementById('root').innerHTML` 一直是空。
+但 `curl /` 和 `/api/status` 都是 200，**服务本身完全正常**。
+
+**排查手法（别一开始就怀疑服务）**：
+1. `curl -D -` 看首页引用的静态资源 → new-api 是 SPA，7 个 `<script>/<link>` 指向 `/static/js/*.js`
+2. 逐个 `curl -o /dev/null -w '%{time_total}'` → 首屏合计 **5.18MB**
+3. 宿主机本地 `curl http://127.0.0.1:3001/...` 只要 **12ms** → 服务端不是瓶颈
+4. 外部访问同一文件 **3~8 秒** → 瓶颈在链路
+5. 再测 `4 并发` 聚合带宽 → **1.5MB/s**（单流 496KB/s）
+   → 结论：**单连接限速**，并发可突破
+
+**关键对照**：VPS 自己出网 **21~35MB/s**，但老板这台机器到任何海外站都只有 ~500KB/s
+（连 Cloudflare 官方测速、jsdelivr、unpkg 都一样）。→ 是**本地国际出口带宽**，
+不是 VPS、不是代理、不是协议（实测 HTTP vs HTTPS 无差异）。
+
+### B. 修法：nginx 前置 + gzip + 静态强缓存（老板访问地址不变）
+
+架构改为：**docker 容器绑 127.0.0.1:3003，nginx 监听 0.0.0.0:3001 反代到 3003**。
+老板的 `http://192.210.174.165:3001` 完全不用改。
+
+nginx 配置要点（`/etc/nginx/sites-enabled/newapi-proxy`）：
+- `/static/` → `proxy_cache`（磁盘缓存 2g）+ `proxy_cache_valid 200 30d`
+- 强缓存：`proxy_hide_header Cache-Control` + `add_header Cache-Control "public, max-age=31536000, immutable"`
+  （**必须 hide 上游的头**，否则会出现两个 `Cache-Control`）
+- **⚠️ 缓存键必须带 `$http_accept_encoding`**：
+  ```nginx
+  proxy_cache_key "$scheme$request_method$host$request_uri$http_accept_encoding";
+  ```
+  上游 new-api 带 `Vary: Accept-Encoding`，但 **nginx 的 proxy_cache 默认无视 Vary**。
+  不加这行 → 第一个「无 gzip」的明文响应（3.4MB）被后续所有请求命中，
+  反而比直连（gzip 996KB）多传 **3.5 倍**，页面直接白屏。
+- `proxy_set_header Accept-Encoding $http_accept_encoding;` 透传编码协商
+- `/v1/` `/api/` 走另一个 location：`proxy_buffering off`（SSE 流式不能缓冲）、`proxy_cache off`
+
+改 compose 的坑：
+- `docker compose down` 对**用 `docker run` 建的旧容器无效**（不属 compose project），
+  必须 `docker rm -f new-api`
+- 重拉 `calciumion/new-api:latest` 会拉到 **arm64** 镜像 → `exec format error` 无限重启。
+  必须在 compose 里写 `platform: linux/amd64`
+- 端口 3002/8080/18099 在这台 VPS 上**已被别的服务占用**（img_server 等），
+  换容器端口前先 `ss -lntp | grep :300X` 查
+
+效果：夸克挂载 **14.3s → 2.0s**（命中浏览器缓存时 **1.0s**，DCL 890ms）。
+
+### C. 500 的真正根因：重试链不换渠道 + 上游 RPM 被打满
+
+日志里的决定性一行：
+```
+[ERR] channel error (channel #25, status code: 500): inference exceeds tpm/rpm limit
+[ERR] channel error (channel #25, status code: 500): rpm exhausted
+[INFO] 重试：25->25->25->25->25      ← 重试 4 次全是同一条渠道！
+[ERR] relay error: inference exceeds tpm/rpm limit
+[GIN] relay | 500 | POST /v1/chat/completions
+```
+
+- **#25 `sensenova multi`（`token.sensenova.cn`）上游 RPM 被打满** → 返回 500
+- new-api 重试时**不会自动排除失败渠道**（二进制里有 `excludeChannels` 字段，
+  但只在「自动禁用」开启时才生效）→ 4 次重试全打 #25 → 最终把 500 透传给客户端
+- #28 `Groq` 同理：`Rate limit reached ... (RPD): Limit 1000, Used 1000`
+
+**正解（两条一起做）**：
+
+1. **开启自动禁用渠道**（new-api 的 `AutomaticDisableChannelEnabled`，默认 `false`）：
+   ```sql
+   insert or replace into options (key,value) values
+     ('AutomaticDisableChannelEnabled','true'),
+     ('AutomaticEnableChannelEnabled','true'),      -- 恢复后自动启用，避免永久禁用
+     ('AutomaticDisableStatusCodes','401,429,500,502,503,504'),
+     ('ChannelDisableThreshold','3'),
+     ('RetryTimes','4');
+   ```
+   `AutomaticDisableStatusCodes` 默认只有 `401`，**必须显式加上 500/503** 才能治限流。
+   生效后实测：#25、#28 连续失败 3 次后状态自动变 **3（自动禁用）**，
+   后续请求自动降级到健康渠道，`重试：25->28->7` 正常切换。
+   （渠道状态：0=未测试 1=启用 2=手动禁用 3=自动禁用）
+
+2. **给关键模型补足备援**（abilities 表，channels 与 abilities 两表都要写）：
+   ```sql
+   insert or replace into abilities ("group",model,channel_id,enabled,priority,weight,tag)
+   values ('vip','kimi-k3',5,1,800,50,NULL), ('default','kimi-k3',5,1,800,50,NULL);
+   ```
+   同时给 channels.model_mapping 加映射（JSON），否则渠道收到的是原模型名。
+   kimi-k3 从只有 #25+#33 变成 #25→#33→#5 三级备援。
+
+**改 DB 前必须备份**：`cp one-api.db one-api.db.bak-<用途>-<时间戳>`。
+
+验证方法：把最高优先级渠道 `abilities.enabled` 置 0 + `docker restart new-api`，
+模拟该渠道持续故障，看请求是否自动降级成功（实测 kimi-k3 自动落到 #33 返回 200）。
+
+
+
+
