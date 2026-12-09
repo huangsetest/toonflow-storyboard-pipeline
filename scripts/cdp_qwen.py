@@ -221,6 +221,75 @@ def upload_ref(path, max_side=768):
     return ev(js)
 
 
+# 参考图区（编辑器里的 imageSlotWrapper）当前挂了几张
+_SLOT_JS = "[...document.querySelectorAll('[class*=imageSlotWrapper]')].length"
+
+
+def _slot_count():
+    try:
+        return int(ev(_SLOT_JS) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def clear_refs(timeout=12):
+    """清空参考图区。
+
+    ⚠️ 千问页面**提交后不会自动清空**参考区，而且对同一张图**去重**
+    （重复上传会弹「已存在相同的图片」）。
+    上一单的残留会让这一单的图被挤到别的序号上 → ref 1/2/3 错位，
+    表现就是「明明传了 3 张，成图只用了 2 张的人物」。
+    所以每次生成前必须先清空。
+    """
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if _slot_count() == 0:
+            return 0
+        ev("(()=>{const b=document.querySelector('[class*=mediaCardClose]');if(b)b.click();return 1})()")
+        time.sleep(0.4)
+    return _slot_count()
+
+
+def upload_refs(paths, log=print, wait=12):
+    """按顺序挂参考图，每张都**等页面真的出现槽位**才算成功（最多重试 1 次）。
+
+    旧实现只 upload_ref 后 sleep(1.5) 就走人，页面异步落位时第三张会被吞掉，
+    于是出现「只挂了 2 张」；而且从不校验，出图后也看不出少了哪张。
+    """
+    if not paths:
+        return 0
+    left = clear_refs()
+    if left:
+        log("  千问：清掉上次残留参考图 %d 张" % left)
+    expect = len(paths)
+    for i, p in enumerate(paths):
+        ok = False
+        for attempt in (1, 2):
+            r = upload_ref(p)
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                time.sleep(0.5)
+                if _slot_count() >= i + 1:
+                    ok = True
+                    break
+            if ok:
+                log("  千问：参考图 %d/%d 已挂上（%s）" % (i + 1, expect, Path(p).name))
+                break
+            log("  千问：参考图 %d/%d 没挂上（%s），%s"
+                % (i + 1, expect, r, "重试一次" if attempt == 1 else "放弃"))
+            time.sleep(1)
+        if not ok:
+            raise RuntimeError(
+                "千问参考图只挂上 %d/%d 张，已中止以免出假图"
+                "（多半是页面弹了红字/上传没落位，检查 create.qianwen.com 登录态后重试）"
+                % (_slot_count(), expect))
+    got = _slot_count()
+    if got < expect:
+        raise RuntimeError("千问参考图只挂上 %d/%d 张，已中止以免出假图" % (got, expect))
+    log("  千问：参考图 %d/%d 已在页面上就位" % (got, expect))
+    return got
+
+
 def _imgs(role="gallery"):
     raw = ev(_IMGS_JS, role=role) or "[]"
     try:
@@ -261,13 +330,7 @@ def generate_qwen(prompt, ratio="9:16", timeout=900, refs=None, log=print):
         raise RuntimeError("千问额度不足/错误：%s" % err)
 
     if refs:
-        for p in refs:
-            try:
-                r = upload_ref(p)
-                log("  参考图 %s -> %s" % (Path(p).name, r))
-                time.sleep(1.5)
-            except Exception as e:  # noqa: BLE001
-                log("  参考图上传失败: %s" % e)
+        upload_refs(refs, log=log)
 
     # 基线：从创作页记录当前图库（结果图直接显示在创作页）
     def _base(u):
