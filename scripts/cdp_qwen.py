@@ -179,8 +179,14 @@ def _set_prompt(text):
     )
 
 
-def upload_ref(path, max_side=768):
-    """把本地图片 base64 分块注入页面，塞进 input[type=file] 并派发 change。"""
+def upload_ref(path, max_side=768, min_side=240):
+    """把本地图片 base64 分块注入页面，塞进 input[type=file] 并派发 change。
+
+    ⚠️ 千问页面硬校验：渐变报红字「请选择分辨率范围为[240, 8000]的图片」，
+    长边小于 240（比如 216×384 的缩略素材）会被**静默拒绝**，槽位不增加。
+    所以这里两头都归一：长边压到 768 以内、短边不足 240 就放大到 240。
+    透明 PNG 先把 alpha 合到白底，否则 convert('RGB') 会变成一片黑。
+    """
     import base64
     import mimetypes
     raw = Path(path).read_bytes()
@@ -188,11 +194,21 @@ def upload_ref(path, max_side=768):
     try:
         import io
         from PIL import Image
-        im = Image.open(path).convert("RGB")
+        im = Image.open(path)
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        else:
+            im = im.convert("RGB")
         w, h = im.size
-        scale = min(1.0, max_side / max(w, h))
-        if scale < 1.0:
-            im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        scale = min(1.0, max_side / max(w, h)) if max(w, h) else 1.0
+        if min(w, h) * scale < min_side:
+            scale = min_side / min(w, h)          # 太小 → 放大（千问要求 ≥240）
+        if abs(scale - 1.0) > 1e-6:
+            im = im.resize((max(1, int(round(w * scale))),
+                            max(1, int(round(h * scale)))), Image.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=85, optimize=True)
         raw = buf.getvalue()
@@ -250,6 +266,17 @@ def clear_refs(timeout=12):
     return _slot_count()
 
 
+def _toast():
+    """页面右上角的红字/提示（上传失败的原因都在这里）。"""
+    try:
+        return ev("(()=>{const t=[...document.querySelectorAll("
+                  "'[class*=toast],[class*=Toast],[role=alert],[class*=message]')]"
+                  ".map(x=>(x.innerText||'').trim()).filter(Boolean);"
+                  "return t.join(' | ')||''})()") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def upload_refs(paths, log=print, wait=12):
     """按顺序挂参考图，每张都**等页面真的出现槽位**才算成功（最多重试 1 次）。
 
@@ -275,14 +302,14 @@ def upload_refs(paths, log=print, wait=12):
             if ok:
                 log("  千问：参考图 %d/%d 已挂上（%s）" % (i + 1, expect, Path(p).name))
                 break
-            log("  千问：参考图 %d/%d 没挂上（%s），%s"
-                % (i + 1, expect, r, "重试一次" if attempt == 1 else "放弃"))
+            log("  千问：参考图 %d/%d 没挂上（%s），%s%s"
+                % (i + 1, expect, r, "重试一次" if attempt == 1 else "放弃",
+                   ("，页面提示：" + _toast()) if _toast() else ""))
             time.sleep(1)
         if not ok:
             raise RuntimeError(
-                "千问参考图只挂上 %d/%d 张，已中止以免出假图"
-                "（多半是页面弹了红字/上传没落位，检查 create.qianwen.com 登录态后重试）"
-                % (_slot_count(), expect))
+                "千问参考图只挂上 %d/%d 张，已中止以免出假图（页面提示：%s）"
+                % (_slot_count(), expect, _toast() or "无"))
     got = _slot_count()
     if got < expect:
         raise RuntimeError("千问参考图只挂上 %d/%d 张，已中止以免出假图" % (got, expect))
